@@ -91,6 +91,8 @@ const firebaseConfig = {
 firebase.initializeApp(firebaseConfig);
 const db = firebase.database();
 const auth = firebase.auth();
+// Keep the login saved on this device until the 30-day limit (see SESSION_DAYS below).
+auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL).catch(err => console.error("persistence", err));
 </script>
 
 <script type="text/babel" data-presets="react">
@@ -105,16 +107,100 @@ function todayStr(){ const d=new Date(); return d.toLocaleDateString("en-US",{mo
 function uid(){ return Date.now().toString(36)+Math.random().toString(36).slice(2,7); }
 function round2(n){ return Math.round((Number(n)+Number.EPSILON)*100)/100; }
 
+// ---------- Login ----------
+const SESSION_DAYS = 30;                       // login times out this many days after you sign in
+const SESSION_MS = SESSION_DAYS * 24 * 60 * 60 * 1000;
+const LOGIN_DOMAIN = "royaltytech.app";        // "armando" -> armando@royaltytech.app (you can also type a full email)
+function toLoginEmail(name){
+  const n = String(name || "").trim().toLowerCase();
+  return n.indexOf("@") >= 0 ? n : n + "@" + LOGIN_DOMAIN;
+}
+
+// Signs out if the login is older than SESSION_DAYS. auth_time is fixed when you type your
+// password, so refreshing tokens in the background does not extend it.
+async function sessionExpired(u){
+  try {
+    const r = await u.getIdTokenResult();
+    const t = Date.parse(r.authTime);
+    return !!t && (Date.now() - t) > SESSION_MS;
+  } catch (err) { console.error(err); return false; }   // offline: don't log out because of a network blip
+}
+
 function useAuth(){
-  const [user, setUser] = useState(undefined);
+  const [state, setState] = useState({ user: undefined, expired: false });
   useEffect(() => {
-    const unsub = auth.onAuthStateChanged(u => {
-      if (u) setUser(u);
-      else auth.signInAnonymously().catch(err => { console.error(err); setUser(null); });
+    let alive = true;
+    const unsub = auth.onAuthStateChanged(async u => {
+      if (!u) { if (alive) setState(s => ({ user: null, expired: s.expired })); return; }
+      if (u.isAnonymous) { auth.signOut().catch(() => {}); return; }   // old no-login sessions must sign in properly
+      if (await sessionExpired(u)) { if (alive) setState({ user: null, expired: true }); auth.signOut().catch(() => {}); return; }
+      if (alive) setState({ user: u, expired: false });
     });
-    return unsub;
+    const recheck = async () => {
+      const u = auth.currentUser;
+      if (u && !u.isAnonymous && await sessionExpired(u)) { if (alive) setState({ user: null, expired: true }); auth.signOut().catch(() => {}); }
+    };
+    const timer = setInterval(recheck, 10 * 60 * 1000);
+    const onVis = () => { if (document.visibilityState === "visible") recheck(); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => { alive = false; unsub(); clearInterval(timer); document.removeEventListener("visibilitychange", onVis); };
   }, []);
-  return user;
+  return state;
+}
+
+function loginErrorMessage(err){
+  const c = (err && err.code) || "";
+  if (c === "auth/invalid-credential" || c === "auth/wrong-password" || c === "auth/user-not-found" || c === "auth/invalid-email" || c === "auth/user-disabled") return "Wrong username or password.";
+  if (c === "auth/too-many-requests") return "Too many tries. Wait a few minutes, then try again.";
+  if (c === "auth/network-request-failed") return "No connection. Check your internet and try again.";
+  if (c === "auth/operation-not-allowed") return "Email/password sign-in is not turned on in Firebase yet.";
+  return "Couldn't sign in (" + (c || "unknown error") + ").";
+}
+
+function LoginScreen({ expired }){
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [showPw, setShowPw] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const submit = async ev => {
+    ev.preventDefault();
+    if (busy) return;
+    if (!username.trim() || !password) { setError("Enter your username and password."); return; }
+    setBusy(true); setError("");
+    try { await auth.signInWithEmailAndPassword(toLoginEmail(username), password); }
+    catch (err) { setError(loginErrorMessage(err)); setBusy(false); }
+  };
+  return e("div", { style: { padding: "4rem 0 2rem" } },
+    e("div", { style: { display: "flex", flexDirection: "column", alignItems: "center", gap: 10, marginBottom: 28 } },
+      e("img", { src: window.LOGO_ICON, alt: "Royalty Tech", style: { height: 64, width: "auto" } }),
+      e("span", { className: "wordmark", style: { fontSize: 26, fontWeight: 700, background: "linear-gradient(135deg, #f4d78a 0%, #c8983c 45%, #8a6423 100%)", WebkitBackgroundClip: "text", WebkitTextFillColor: "transparent" } }, "Royalty Tech"),
+      e("span", { style: { fontSize: 13, color: "var(--text-secondary)" } }, "Inventory — sign in")
+    ),
+    e("form", { onSubmit: submit, style: { background: "var(--surface-1)", borderRadius: "var(--radius)", padding: "1.1rem", display: "flex", flexDirection: "column", gap: 12, border: "1px solid var(--border)" } },
+      expired && e("div", { style: { fontSize: 13, background: "var(--surface-0)", borderRadius: 10, padding: "0.55rem 0.75rem", color: "var(--text-secondary)" } }, "Your " + SESSION_DAYS + "-day login ended. Please sign in again."),
+      e("label", { style: { fontSize: 12, color: "var(--text-secondary)", display: "flex", flexDirection: "column", gap: 4 } }, "Username",
+        e("input", { type: "text", name: "username", autoComplete: "username", autoCapitalize: "none", autoCorrect: "off", spellCheck: false, value: username, onChange: ev => setUsername(ev.target.value), disabled: busy })
+      ),
+      e("label", { style: { fontSize: 12, color: "var(--text-secondary)", display: "flex", flexDirection: "column", gap: 4 } }, "Password",
+        e("div", { style: { display: "flex", gap: 6 } },
+          e("input", { type: showPw ? "text" : "password", name: "password", autoComplete: "current-password", value: password, onChange: ev => setPassword(ev.target.value), disabled: busy, style: { flex: 1, minWidth: 0 } }),
+          e("button", { type: "button", onClick: () => setShowPw(v => !v), style: { fontSize: 13 } }, showPw ? "Hide" : "Show")
+        )
+      ),
+      error && e("div", { role: "alert", style: { fontSize: 13, color: "var(--text-danger)", background: "var(--bg-danger)", borderRadius: 10, padding: "0.5rem 0.75rem" } }, error),
+      e("button", { type: "submit", disabled: busy, style: { background: "#0071e3", color: "#fff", border: "1px solid #0071e3", fontWeight: 600, padding: "0.65rem" } }, busy ? "Signing in…" : "Sign in")
+    ),
+    e("div", { style: { textAlign: "center", fontSize: 11, color: "var(--text-muted)", marginTop: 14 } }, "You'll stay signed in on this device for " + SESSION_DAYS + " days.")
+  );
+}
+
+// Decides what to show: loading, login, or the inventory itself.
+function App(){
+  const { user, expired } = useAuth();
+  if (user === undefined) return e("div", { style: { padding: "3rem 0", textAlign: "center", color: "var(--text-secondary)" } }, "Loading…");
+  if (!user) return e(LoginScreen, { expired });
+  return e(Inventory, { user });
 }
 
 function useFirebaseList(path){
@@ -132,8 +218,7 @@ function useFirebaseList(path){
   return [data, connected];
 }
 
-function App(){
-  const user = useAuth();
+function Inventory({ user }){
   const [items, itemsConnected] = useFirebaseList("items");
   const [sales, salesConnected] = useFirebaseList("sales");
   const [log] = useFirebaseList("changelog");
@@ -568,9 +653,12 @@ function App(){
   return e("div", null,
     e("div", { className: "topbar" },
       e("div", { className: "topbar-brand" },   e("img", { src: window.LOGO_ICON, alt: "Royalty Tech", style: { height: 28, width: "auto", display: "block" } }),   e("span", { className: "wordmark" }, "Royalty Tech") ),
+      e("div", { style: { display: "flex", alignItems: "center" } },
       e("span", { style: { fontSize: 12, color: "var(--text-secondary)", display: "flex", alignItems: "center" } },
         e("span", { className: "status-dot", style: { background: connected ? "#1c7c3d" : "#b3261e" } }),
         connected ? "Live" : "Offline"
+      ),
+      e("button", { onClick: () => { if (window.confirm("Sign out of Royalty Tech on this device?")) auth.signOut(); }, style: { fontSize: 12, padding: "0.3rem 0.6rem", marginLeft: 8 } }, "Sign out")
       )
     ),
 
